@@ -1,0 +1,176 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
+
+import type { Limit, Snapshot } from '../types'
+
+const NAMES: Record<string, string> = { five_hour: '5 小时', seven_day: '每周' }
+
+const snapshot = atom({ plugin: 'plan-usage', key: 'snapshot' } as const, null, {
+  shape: 'snapshot-1',
+})
+const isLoading = atom({ plugin: 'plan-usage', key: 'isLoading' } as const, false)
+const hasFailed = atom({ plugin: 'plan-usage', key: 'hasFailed' } as const, false)
+const isHidden = atom({ plugin: 'plan-usage', key: 'isHidden' } as const, false)
+
+const fromEngine = (list: readonly SessionRateLimit[]): Limit[] =>
+  list
+    .filter(one => one.kind in NAMES && one.resetsAt !== undefined)
+    .map(one => ({
+      kind: one.kind,
+      percent: one.percentUsed,
+      resetsAt: Date.parse(one.resetsAt ?? ''),
+    }))
+
+const fromProbe = (stdout: string): Limit[] => {
+  for (const line of stdout.split('\n').reverse()) {
+    try {
+      const windows = JSON.parse(line).rate_limit_info?.unifiedWindows ?? {}
+      const limits = Object.keys(NAMES)
+        .filter(kind => typeof windows[kind]?.utilization === 'number')
+        .map(kind => ({
+          kind,
+          percent: Math.round(windows[kind].utilization * 1000) / 10,
+          resetsAt: windows[kind].resetsAt * 1000,
+        }))
+      if (limits.length > 0) return limits
+    } catch {
+      // 不是 JSON 的行跳过
+    }
+  }
+  return []
+}
+
+const save = async ($: EngineInterface, limits: Limit[]) => {
+  const next: Snapshot = { at: await $.clock.now(), limits }
+  await update($, snapshot, () => next)
+  await update($, hasFailed, () => false)
+  await $.store.set('latest', next)
+}
+
+/** 只在终端里的会话（CLI）：那里有自带的 /usage，插件什么都不做。 */
+const isCli = async ($: EngineInterface) => {
+  const surfaces = await $.session.surfaces()
+  return surfaces.length > 0 && surfaces.every(one => one === 'terminal')
+}
+
+/** 隐藏或恢复用量条；记在 store 里，新会话也照此显示。 */
+const setHidden = async ($: EngineInterface, value: boolean) => {
+  await update($, isHidden, () => value)
+  await $.store.set('isHidden', value)
+}
+
+/** 取最新用量，只由 /plan-usage 和“刷新”按钮调用。引擎有数据就直接用，没有才发探测请求。 */
+const refresh = async ($: EngineInterface) => {
+  if ((await $.env.get('PLAN_USAGE_PROBE')) !== undefined) return
+  if (await isCli($)) return
+  const own = fromEngine((await $.session.usage()).rateLimits)
+  if (own.length > 0) return save($, own)
+
+  // 正在查的时候再点，不重复发
+  if (await read($, isLoading)) return
+  await update($, isLoading, () => true)
+  try {
+    const env = await $.process.hookEnv()
+    const { stdout } = await $.process.run([`${env.CLAUDE_PLUGIN_ROOT}/bin/probe.sh`], {
+      timeoutMs: 45_000,
+    })
+    const limits = fromProbe(stdout)
+    if (limits.length > 0) await save($, limits)
+    else await update($, hasFailed, () => true)
+  } catch {
+    await update($, hasFailed, () => true)
+  } finally {
+    await update($, isLoading, () => false)
+  }
+}
+
+const two = (n: number) => String(n).padStart(2, '0')
+const clockText = (ms: number, now: number) => {
+  const d = new Date(ms)
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`
+  return d.toDateString() === new Date(now).toDateString()
+    ? time
+    : `${two(d.getMonth() + 1)}-${two(d.getDate())} ${time}`
+}
+const describe = (limit: Limit, now: number) =>
+  limit.resetsAt <= now
+    ? { percent: 0, reset: '已重置' }
+    : { percent: limit.percent, reset: `${clockText(limit.resetsAt, now)} 重置` }
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    if (e.surface === 'terminal' || (await isCli($))) return started
+    await $.command.register({ name: 'plan-usage', description: '刷新套餐的 5 小时和每周用量，并恢复显示用量条' })
+    const wasHidden = (await $.store.get('isHidden')) === true
+    await update($, isHidden, () => wasHidden)
+    // 只显示上次存下的数字，不发请求
+    const held = (await $.store.get('latest')) as Snapshot | undefined
+    if (held !== undefined) await update($, snapshot, () => held)
+    return started
+  })
+
+  on('session.measure', async ($, e, next) => {
+    const limits = fromEngine(e.rateLimits)
+    if (limits.length > 0 && !(await isCli($))) await save($, limits)
+    return next(e)
+  })
+
+  on('command.run', { command: 'plan-usage' }, async $ => {
+    await setHidden($, false)
+    await refresh($)
+    const held = await read($, snapshot)
+    if (held === null) return { text: '没取到套餐用量。' }
+    const now = await $.clock.now()
+    const lines = held.limits.map(one => {
+      const { percent, reset } = describe(one, now)
+      return `${NAMES[one.kind]}：${Math.round(percent)}% · ${reset}`
+    })
+    return { text: [...lines, `更新于 ${clockText(held.at, now)}`].join('\n') }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'desktop' || e.props.hasSurvey) return next(e)
+    if (await read($, isHidden)) return next(e)
+    const held = await read($, snapshot)
+    const loading = await read($, isLoading)
+    const failed = await read($, hasFailed)
+    if (held === null && !loading && !failed) return next(e)
+
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const now = await $.clock.now()
+    // 保证只占一行：窗口变窄时长条先缩短，再窄就省掉重置时间
+    const hasRoom = e.props.bodyColumns >= 64
+
+    return (
+      <Box width="100%" gap="md" alignItems="center" justifyContent="space-between">
+        <Box gap="md" alignItems="center" flexShrink={1} minWidth={0}>
+          {(held?.limits ?? []).map(one => {
+            const { percent, reset } = describe(one, now)
+            const fill = Math.min(100, Math.max(0, Math.round(percent)))
+            const color = percent >= 90 ? 'error' : percent >= 70 ? 'warning' : 'success'
+            return (
+              <Box gap="sm" alignItems="center" flexShrink={1} minWidth={0}>
+                <Box flexShrink={0}>
+                  <Text>{NAMES[one.kind]}</Text>
+                </Box>
+                <Box width={12} minWidth={3} height={0.3} flexShrink={1} backgroundColor="promptBorder">
+                  <Box width={`${fill}%`} height={0.3} backgroundColor={color} />
+                </Box>
+                <Box flexShrink={0}>
+                  <Text dimColor>{hasRoom ? `${Math.round(percent)}% · ${reset}` : `${Math.round(percent)}%`}</Text>
+                </Box>
+              </Box>
+            )
+          })}
+          {failed && <Text color="warning">没取到最新用量</Text>}
+        </Box>
+        {/* ✕ 不用 role="dismiss"：Desktop 会把它单独贴到最右边，和“刷新”之间留出空档 */}
+        <Box gap="xs" alignItems="center" flexShrink={0}>
+          <Button key="refresh" label={loading ? '刷新中' : '刷新'} onPress={() => refresh($)} />
+          <Button key="hide" label="✕" onPress={() => setHidden($, true)} />
+        </Box>
+      </Box>
+    )
+  })
+}

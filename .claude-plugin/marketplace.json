@@ -1,0 +1,8 @@
+{
+  "name": "claude-plan-usage",
+  "description": "在 Claude Desktop 里显示订阅套餐用量的插件",
+  "owner": { "name": "justinchoi929" },
+  "plugins": [
+    { "name": "plan-usage", "source": "./", "description": "在 Claude Desktop 里显示订阅套餐的 5 小时和每周用量" }
+  ]
+}

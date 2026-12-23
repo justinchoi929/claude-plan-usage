@@ -40,9 +40,25 @@ const fromProbe = (stdout: string): Limit[] => {
   return []
 }
 
+/** Desktop 交给当前会话的凭据。不看 CLAUDE_CODE_OAUTH_TOKEN：它可能来自命令行的配置，是另一个账号。 */
+const hostToken = ($: EngineInterface) => $.env.get('ANTHROPIC_AUTH_TOKEN')
+
+/**
+ * 当前账号在 store 里的键。Desktop 可以换账号，数字要分开存，免得串。
+ * 只用 token 的哈希前几位区分，不存 token 本身。
+ */
+const storeKey = async ($: EngineInterface) => {
+  const token = await hostToken($)
+  if (!token) return 'latest'
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
+  const hex = [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+  return `latest-${hex.slice(0, 12)}`
+}
+
 const save = async ($: EngineInterface, limits: Limit[]) => {
-  const next: Snapshot = { at: await $.clock.now(), limits }
-  await $.store.set('latest', next)
+  const key = await storeKey($)
+  const next: Snapshot = { key, at: await $.clock.now(), limits }
+  await $.store.set(key, next)
   await update($, snapshot, () => next)
   await update($, hasFailed, () => false)
 }
@@ -67,10 +83,13 @@ const sync = async ($: EngineInterface) => {
   const hidden = (await $.store.get('isHidden')) === true
   if (hidden !== (await read($, isHidden))) await update($, isHidden, () => hidden)
 
-  const latest = (await $.store.get('latest')) as Snapshot | undefined
-  const mine = await read($, snapshot)
-  if (latest !== undefined && (mine === null || latest.at > mine.at)) {
-    await update($, snapshot, () => latest)
+  const key = await storeKey($)
+  const latest = (await $.store.get(key)) as Snapshot | undefined
+  const held = await read($, snapshot)
+  // 换了账号，手上的数字就作废
+  const mine = held?.key === key ? held : null
+  if (mine !== held || (latest !== undefined && (mine === null || latest.at > mine.at))) {
+    await update($, snapshot, () => latest ?? null)
     await update($, hasFailed, () => false)
   }
 }
@@ -82,12 +101,20 @@ const refresh = async ($: EngineInterface) => {
   const own = fromEngine((await $.session.usage()).rateLimits)
   if (own.length > 0) return save($, own)
 
+  // 不是订阅 token（比如 API key）就没有套餐用量可查，也不退回命令行的账号
+  const token = await hostToken($)
+  if (!token?.startsWith('sk-ant-oat')) {
+    await update($, hasFailed, () => true)
+    return
+  }
+
   // 正在查的时候再点，不重复发
   if (await read($, isLoading)) return
   await update($, isLoading, () => true)
   try {
     const env = await $.process.hookEnv()
     const { stdout } = await $.process.run([`${env.CLAUDE_PLUGIN_ROOT}/bin/probe.sh`], {
+      stdin: `${token}\n`,
       timeoutMs: 45_000,
     })
     const limits = fromProbe(stdout)

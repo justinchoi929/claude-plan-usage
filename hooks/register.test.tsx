@@ -16,19 +16,22 @@ const EVENT = JSON.stringify({
   },
 })
 
+const TOKEN = 'sk-ant-oat-test'
+
 const world = (on: any, options: { native?: any[]; stdout?: string; env?: Record<string, string>; surface?: string; store?: Record<string, any> }) => {
-  const seen = { runs: 0, stored: { ...options.store } as Record<string, any>, clock: mock.clock(on, { now: NOW }) }
+  const seen = { runs: 0, stdin: '', stored: { ...options.store } as Record<string, any>, clock: mock.clock(on, { now: NOW }) }
   on('store.get', (_: any, e: any) => ({ value: seen.stored[e.key] }))
   on('store.set', (_: any, e: any) => {
     seen.stored[e.key] = e.value
     return { value: undefined }
   })
-  mock.env(on, options.env ?? {})
+  mock.env(on, { ANTHROPIC_AUTH_TOKEN: TOKEN, ...options.env })
   on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: options.native ?? [] } }))
   on('session.surfaces', () => ({ value: [options.surface ?? 'desktop'] }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/mod' } }))
-  on('process.run', () => {
+  on('process.run', (_: any, e: any) => {
     seen.runs += 1
+    seen.stdin = e.init?.stdin ?? e.stdin ?? ''
     return { value: { exitCode: 0, stdout: options.stdout ?? '', stderr: '' } }
   })
   on('command.run', () => ({}))
@@ -130,8 +133,8 @@ for (const [surface, commands] of [['terminal', 0], ['desktop', 1]] as const) {
 }
 
 test('新会话直接显示上次的数字，不发请求', async ($, on) => {
-  const latest = { at: NOW, limits: [{ kind: 'five_hour', percent: 33, resetsAt: NOW + 3600_000 }] }
-  const seen = world(on, { store: { latest } })
+  const latest = { key: 'latest', at: NOW, limits: [{ kind: 'five_hour', percent: 33, resetsAt: NOW + 3600_000 }] }
+  const seen = world(on, { env: { ANTHROPIC_AUTH_TOKEN: '' }, store: { latest } })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: { command: 'plan-usage' } }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -151,8 +154,8 @@ test('窄窗口只留长条和百分比', async ($, on) => {
 })
 
 test('切回会话时跟上别的会话的刷新、隐藏和恢复，不发请求', async ($, on) => {
-  const other = (percent: number, at: number) => ({ at, limits: [{ kind: 'five_hour', percent, resetsAt: NOW + 3600_000 }] })
-  const seen = world(on, { store: { latest: other(33, NOW) } })
+  const other = (percent: number, at: number) => ({ key: 'latest', at, limits: [{ kind: 'five_hour', percent, resetsAt: NOW + 3600_000 }] })
+  const seen = world(on, { env: { ANTHROPIC_AUTH_TOKEN: '' }, store: { latest: other(33, NOW) } })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.attach', (_: any, e: any) => ({ clientId: e.clientId }))
   on('command.register', () => ({ value: { command: 'plan-usage' } }))
@@ -175,6 +178,32 @@ test('切回会话时跟上别的会话的刷新、隐藏和恢复，不发请�
   seen.stored.isHidden = false
   await switchBack()
   expect(await shows(/55%/)).toBe(true)
+  expect(seen.runs).toBe(0)
+  await ui.unmount()
+})
+
+test('不同账号的数字分开存，不串，也不把 token 写进 store', async ($, on) => {
+  const old = { key: 'latest', at: NOW, limits: [{ kind: 'five_hour', percent: 77, resetsAt: NOW + 3600_000 }] }
+  const seen = world(on, { stdout: EVENT, store: { latest: old, 'latest-other': { ...old, key: 'latest-other' } } })
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'plan-usage' } }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /77%/ })).toBeUndefined()
+  await run($)
+  expect(await ui.find({ type: 'Text', text: /18%/ })).toBeDefined()
+  expect(seen.stdin.trim()).toBe(TOKEN)
+  expect(seen.stored.latest).toEqual(old)
+  expect(Object.keys(seen.stored).filter(key => /^latest-[0-9a-f]{12}$/.test(key)).length).toBe(1)
+  expect(JSON.stringify(seen.stored).includes(TOKEN)).toBe(false)
+  await ui.unmount()
+})
+
+test('Desktop 用的不是订阅 token 时不发请求，也不退回命令行的账号', async ($, on) => {
+  const seen = world(on, { stdout: EVENT, env: { ANTHROPIC_AUTH_TOKEN: 'sk-ant-api-test', CLAUDE_CODE_OAUTH_TOKEN: TOKEN } })
+  await run($)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /没取到/ })).toBeDefined()
   expect(seen.runs).toBe(0)
   await ui.unmount()
 })

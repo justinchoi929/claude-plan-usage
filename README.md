@@ -20,7 +20,7 @@
 需要先满足两点：
 
 - macOS，并已安装 Claude Desktop 和 Claude Code 命令行。
-- 本机的 `claude` 用的是**订阅账号**。API key 按量计费，没有套餐用量可查。
+- Desktop 用的是**订阅账号**的 token（`sk-ant-oat` 开头）。API key 按量计费，没有套餐用量可查。
 
 在终端里运行：
 
@@ -49,7 +49,7 @@ claude plugin install plan-usage --marketplace justinchoi929/claude-plan-usage
 - 用量条平时是绿色，到 70% 变黄，到 90% 变红。
 - 重置时间按电脑的系统时区显示。
 - 窗口较窄时用量条会变短，再窄就不显示重置时间。
-- 所有会话共用一份数字：在一个会话里刷新后，切到其他打开的会话时也会显示新数字，不会多发请求。
+- 同一账号的所有会话共用一份数字，不同账号分开存：在一个会话里刷新后，切到其他打开的会话时也会显示新数字，不会多发请求。
 - 数字不会自动重新查询，新会话会先显示上次查到的数字。输入 `/plan-usage` 查询时，结果里会写明更新时间。
 
 ## 工作原理
@@ -57,7 +57,7 @@ claude plugin install plan-usage --marketplace justinchoi929/claude-plan-usage
 插件按下面的顺序取数：
 
 1. **Claude Code 已有的限额数据。** 有就直接用，不发请求。
-2. **一条很小的探测请求。** 没有现成数据时，用本机的 `claude` 向 Haiku 发一条“ok”，再从返回的限额事件里读出用量。
+2. **一条很小的探测请求。** 没有现成数据时，用 Desktop 当前会话的账号，通过 `claude` 程序向 Haiku 发一条“ok”，再从返回的限额事件里读出用量。
 
 只有点“刷新”或输入 `/plan-usage` 才会发探测请求。开会话、发消息、等待回复时都不会发。
 
@@ -67,9 +67,9 @@ claude plugin install plan-usage --marketplace justinchoi929/claude-plan-usage
 
 ### 隐私
 
-- 插件代码不读取、不保存登录凭据，登录由本机的 `claude` 自己处理。
-- 探测请求由 `claude` 发出，走它平时的连接。插件没有自己的服务器，也不收集数据。
-- 保存在本机的只有：最近一次的用量百分比、重置时间、查询时间，以及用量条是否隐藏。
+- 插件会读取 Desktop 传给当前会话的 token，只用来发探测请求和区分账号。token 不会写进文件或命令行参数。
+- 探测请求由 `claude` 程序直接发给 Anthropic。插件没有自己的服务器，也不收集数据。
+- 保存在本机的只有：最近一次的用量百分比、重置时间、查询时间、用来区分账号的 token 哈希片段，以及用量条是否隐藏。
 
 ## 常见问题
 
@@ -79,11 +79,11 @@ claude plugin install plan-usage --marketplace justinchoi929/claude-plan-usage
 
 **显示“没取到最新用量”**
 
-在终端里运行 `claude -p ok`，看能不能正常回复。不能的话，通常是登录过期或网络问题。能正常回复但仍取不到，可能是用的 API key，或者 Claude Code 更新后改了限额事件的格式，欢迎提 issue。
+先在 Desktop 里发一条消息，看能不能正常回复。不能的话，通常是 token 过期或网络问题。能正常回复但仍取不到，可能是 Desktop 用的是 API key，或者 Claude Code 更新后改了限额事件的格式，欢迎提 issue。
 
 **数字和我预期的不一样**
 
-插件查的是本机 `claude` 登录的账号。如果 Desktop 用的是另一个账号，两边的用量就对不上。
+插件查的是 Desktop 当前会话的账号。终端里的 `claude` 如果用的是另一个账号，那边 `/usage` 的数字就会不同。
 
 **支持 Windows 或 Linux 吗**
 

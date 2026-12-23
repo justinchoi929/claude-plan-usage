@@ -30,9 +30,9 @@ Quit Claude Desktop completely (Cmd+Q), open it again and start a new Code sessi
 | --- | --- |
 | Type `/plan-usage` | Checks your usage, prints it in the chat, and shows the bar again if it was hidden |
 | Click 刷新 (Refresh) | Checks your usage |
-| Click ✕ | Hides the bar, in new sessions too |
+| Click ✕ | Hides the bar, in your other sessions and new ones too |
 
-The bars turn yellow at 70% and red at 90%. Reset times use your computer's time zone and are left out in very narrow windows. The numbers don't update by themselves: a new session first shows the last ones, and `/plan-usage` prints when they were checked.
+The bars turn yellow at 70% and red at 90%. Reset times use your computer's time zone and are left out in very narrow windows. All sessions share the same numbers: refresh in one, and your other open sessions show the new numbers when you switch to them, without sending more requests. The plugin doesn't check again by itself: a new session first shows the last ones, and `/plan-usage` prints when they were checked.
 
 ## How it works
 

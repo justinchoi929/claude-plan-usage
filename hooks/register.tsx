@@ -42,9 +42,9 @@ const fromProbe = (stdout: string): Limit[] => {
 
 const save = async ($: EngineInterface, limits: Limit[]) => {
   const next: Snapshot = { at: await $.clock.now(), limits }
+  await $.store.set('latest', next)
   await update($, snapshot, () => next)
   await update($, hasFailed, () => false)
-  await $.store.set('latest', next)
 }
 
 /** 只在终端里的会话（CLI）：那里有自带的 /usage，插件什么都不做。 */
@@ -55,8 +55,24 @@ const isCli = async ($: EngineInterface) => {
 
 /** 隐藏或恢复用量条；记在 store 里，新会话也照此显示。 */
 const setHidden = async ($: EngineInterface, value: boolean) => {
-  await update($, isHidden, () => value)
   await $.store.set('isHidden', value)
+  await update($, isHidden, () => value)
+}
+
+/**
+ * 从所有会话共用的 store 同步：别的会话刷新、隐藏或恢复过，切到这里时就跟着变。
+ * 只读本机文件，不发请求；没有变化就不写状态，免得白白重画。
+ */
+const sync = async ($: EngineInterface) => {
+  const hidden = (await $.store.get('isHidden')) === true
+  if (hidden !== (await read($, isHidden))) await update($, isHidden, () => hidden)
+
+  const latest = (await $.store.get('latest')) as Snapshot | undefined
+  const mine = await read($, snapshot)
+  if (latest !== undefined && (mine === null || latest.at > mine.at)) {
+    await update($, snapshot, () => latest)
+    await update($, hasFailed, () => false)
+  }
 }
 
 /** 取最新用量，只由 /plan-usage 和“刷新”按钮调用。引擎有数据就直接用，没有才发探测请求。 */
@@ -102,13 +118,15 @@ export const register: Register = on => {
     const started = await next(e)
     if (e.surface === 'terminal' || (await isCli($))) return started
     await $.command.register({ name: 'plan-usage', description: '刷新套餐的 5 小时和每周用量，并恢复显示用量条' })
-    const wasHidden = (await $.store.get('isHidden')) === true
-    await update($, isHidden, () => wasHidden)
-    // 只显示上次存下的数字，不发请求
-    const held = (await $.store.get('latest')) as Snapshot | undefined
-    if (held !== undefined) await update($, snapshot, () => held)
+    await sync($)
     return started
   })
+
+  // Desktop 切走会话时发 detach，切回来时发 attach：趁这时读一下别的会话留下的数字
+  on('session.attach', async ($, e, next) => {
+    if (e.surface === 'desktop') await sync($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('session.measure', async ($, e, next) => {
     const limits = fromEngine(e.rateLimits)

@@ -1,6 +1,6 @@
 {
   "name": "plan-usage",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "在 Claude Desktop 的输入框上方显示订阅套餐的 5 小时和每周用量",
   "author": { "name": "justinchoi929", "url": "https://github.com/justinchoi929" },
   "homepage": "https://github.com/justinchoi929/claude-plan-usage",
